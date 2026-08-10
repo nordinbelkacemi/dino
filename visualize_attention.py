@@ -16,7 +16,6 @@ import sys
 import argparse
 import random
 import colorsys
-import requests
 from io import BytesIO
 
 import matplotlib.pyplot as plt
@@ -152,6 +151,9 @@ if __name__ == '__main__':
         # user has not specified any image - we use our own image
         print("Please use the `--image_path` argument to indicate the path of the image you wish to visualize.")
         print("Since no image path have been provided, we take the first image in our paper.")
+        # imported lazily: only the demo-image path needs it, so `--image_path` works
+        # without `requests` installed
+        import requests
         response = requests.get("https://dl.fbaipublicfiles.com/dino/img.png")
         img = Image.open(BytesIO(response.content))
         img = img.convert('RGB')

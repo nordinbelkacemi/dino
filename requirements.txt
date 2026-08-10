@@ -1,19 +1,30 @@
-# DINO — Python 3.12 / CUDA 13 / PyTorch 2.13 stack.
+# DINO, ported to Python 3.12 / PyTorch 2.x.
 #
-# For a CUDA 13 build of PyTorch, install torch/torchvision from the cu130 index first:
+# !! DO NOT install torch/torchvision from this file on Kaggle or Colab. !!
+# Those images ship a torch built against their exact CUDA driver; reinstalling it
+# breaks GPU support. They already satisfy the versions below -- just install the
+# extras:  pip install matplotlib opencv-python scikit-image tqdm requests
+#
+# For a local CUDA install, get torch from the matching index first, e.g. CUDA 13:
 #   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
-# then `pip install -r requirements.txt` for the rest.
-# On Kaggle, torch/torchvision are preinstalled — do not reinstall them.
+# The CUDA build is independent of this code; nothing here is CUDA-version specific.
 
-torch>=2.13,<3
-torchvision>=0.28,<1
-numpy>=2.0            # np.in1d was removed in 2.0; the code uses np.isin
-Pillow>=10            # Image.ANTIALIAS was removed in 10.0; the code uses Image.Resampling.LANCZOS
+# Floors are set by the newest API each package is used through:
+#   torch       2.3  -> torch.amp.GradScaler("cuda") / device-generic torch.amp
+#   torchvision 0.14 -> models.list_models() / models.get_model()
+#   numpy       -    -> works on 1.x and 2.x (uses np.isin, not the removed np.in1d)
+#   Pillow      9.1  -> Image.Resampling.* (Image.ANTIALIAS was removed in 10.0)
+# Verified end-to-end on torch 2.10.0/torchvision 0.25.0 and torch 2.13.0/torchvision 0.28.0,
+# with numpy 2.5 and Pillow 12, on Python 3.12.
+torch>=2.3
+torchvision>=0.14
+numpy
+Pillow>=9.1
 
-# Only needed by specific scripts:
-matplotlib            # visualize_attention.py, video_generation.py
-opencv-python         # video_generation.py, eval_video_segmentation.py
-scikit-image          # visualize_attention.py --threshold
-tqdm                  # video_generation.py, eval_video_segmentation.py
-requests              # visualize_attention.py (fetching the demo image)
-submitit              # run_with_submitit.py (SLURM clusters only)
+# Per-script extras (none are needed for main_dino.py / eval_knn.py / eval_linear.py):
+matplotlib          # visualize_attention.py, video_generation.py
+opencv-python       # video_generation.py, eval_video_segmentation.py
+scikit-image        # visualize_attention.py --threshold
+tqdm                # video_generation.py, eval_video_segmentation.py
+requests            # visualize_attention.py, only when no --image_path is given
+submitit            # run_with_submitit.py (SLURM clusters only)

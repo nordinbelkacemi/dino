@@ -168,6 +168,10 @@ Kaggle notebook needs nothing more than:
     --output_dir /kaggle/working/dino --epochs 20 --batch_size_per_gpu 32
 ```
 Notes for Kaggle specifically:
+* **Do not reinstall torch.** Kaggle ships a torch built against its own CUDA driver
+  (e.g. 2.10.0+cu128) and reinstalling it breaks GPU support. Nothing here needs a
+  specific CUDA version; the code is verified on torch 2.10 and 2.13, and needs >= 2.3.
+  Only install the per-script extras listed in `requirements.txt`.
 * **Both GPUs.** On a 2×T4 session, use `torchrun` (`torch.distributed.launch` is deprecated):
   `!torchrun --nproc_per_node=2 main_dino.py ...`
 * **Internet off.** XCiT backbones are fetched from `torch.hub` and are unavailable when the
