@@ -17,6 +17,7 @@ Misc functions.
 Mostly copy-paste from torchvision references or other public repos like DETR:
 https://github.com/facebookresearch/detr/blob/master/util/misc.py
 """
+import argparse
 import os
 import sys
 import time
@@ -24,6 +25,7 @@ import math
 import random
 import datetime
 import subprocess
+import warnings
 from collections import defaultdict, deque
 
 import numpy as np
@@ -68,9 +70,33 @@ class Solarization(object):
             return img
 
 
+def torch_load(path_or_url, map_location="cpu", is_url=False):
+    """
+    Load a checkpoint, coping with the `weights_only=True` default introduced in torch 2.6.
+
+    Checkpoints written by older versions of this repo pickle an `argparse.Namespace`
+    under the "args" key, which the safe unpickler rejects. We therefore try the safe
+    path first and only fall back to the unsafe one for local files we are asked to read.
+    """
+    loader = torch.hub.load_state_dict_from_url if is_url else torch.load
+    kwargs = {"map_location": map_location}
+    try:
+        return loader(path_or_url, weights_only=True, **kwargs)
+    except Exception:
+        if is_url:
+            raise
+        warnings.warn(
+            f"{path_or_url} could not be loaded with `weights_only=True` (it most likely "
+            "predates torch 2.6). Falling back to `weights_only=False`, which executes "
+            "arbitrary pickled code -- only do this for checkpoints you trust.",
+            stacklevel=2,
+        )
+        return loader(path_or_url, weights_only=False, **kwargs)
+
+
 def load_pretrained_weights(model, pretrained_weights, checkpoint_key, model_name, patch_size):
     if os.path.isfile(pretrained_weights):
-        state_dict = torch.load(pretrained_weights, map_location="cpu")
+        state_dict = torch_load(pretrained_weights)
         if checkpoint_key is not None and checkpoint_key in state_dict:
             print(f"Take key {checkpoint_key} in provided checkpoint dict")
             state_dict = state_dict[checkpoint_key]
@@ -103,7 +129,7 @@ def load_pretrained_weights(model, pretrained_weights, checkpoint_key, model_nam
             url = "dino_resnet50_pretrain/dino_resnet50_pretrain.pth"
         if url is not None:
             print("Since no pretrained weights have been provided, we load the reference pretrained DINO weights.")
-            state_dict = torch.hub.load_state_dict_from_url(url="https://dl.fbaipublicfiles.com/dino/" + url)
+            state_dict = torch_load("https://dl.fbaipublicfiles.com/dino/" + url, is_url=True)
             model.load_state_dict(state_dict, strict=True)
         else:
             print("There is no reference weights available for this model => We use random weights.")
@@ -123,7 +149,9 @@ def load_pretrained_linear_weights(linear_classifier, model_name, patch_size):
         url = "dino_resnet50_pretrain/dino_resnet50_linearweights.pth"
     if url is not None:
         print("We load the reference pretrained linear weights.")
-        state_dict = torch.hub.load_state_dict_from_url(url="https://dl.fbaipublicfiles.com/dino/" + url)["state_dict"]
+        state_dict = torch_load("https://dl.fbaipublicfiles.com/dino/" + url, is_url=True)["state_dict"]
+        # these were saved from a DDP-wrapped classifier, so they carry a `module.` prefix
+        state_dict = match_module_prefix(state_dict, linear_classifier)
         linear_classifier.load_state_dict(state_dict, strict=True)
     else:
         print("We use random linear weights.")
@@ -158,7 +186,7 @@ def restart_from_checkpoint(ckp_path, run_variables=None, **kwargs):
     print("Found checkpoint at {}".format(ckp_path))
 
     # open checkpoint file
-    checkpoint = torch.load(ckp_path, map_location="cpu")
+    checkpoint = torch_load(ckp_path)
 
     # key is what to look for in the checkpoint file
     # value is the object to load
@@ -166,7 +194,9 @@ def restart_from_checkpoint(ckp_path, run_variables=None, **kwargs):
     for key, value in kwargs.items():
         if key in checkpoint and value is not None:
             try:
-                msg = value.load_state_dict(checkpoint[key], strict=False)
+                # tolerate checkpoints written with a different DDP wrapping than ours
+                # (e.g. saved on 2 GPUs, resumed on 1)
+                msg = value.load_state_dict(match_module_prefix(checkpoint[key], value), strict=False)
                 print("=> loaded '{}' from checkpoint '{}' with msg {}".format(key, ckp_path, msg))
             except TypeError:
                 try:
@@ -219,6 +249,8 @@ def fix_random_seeds(seed=31):
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     np.random.seed(seed)
+    # the PIL-based augmentations (GaussianBlur, Solarization) draw from `random`
+    random.seed(seed)
 
 
 class SmoothedValue(object):
@@ -245,8 +277,8 @@ class SmoothedValue(object):
         """
         if not is_dist_avail_and_initialized():
             return
-        t = torch.tensor([self.count, self.total], dtype=torch.float64, device='cuda')
-        dist.barrier()
+        t = torch.tensor([self.count, self.total], dtype=torch.float64, device=collective_device())
+        barrier()
         dist.all_reduce(t)
         t = t.tolist()
         self.count = int(t[0])
@@ -428,6 +460,94 @@ def is_dist_avail_and_initialized():
     return True
 
 
+def collective_device():
+    """Device that collectives must operate on: NCCL needs CUDA tensors, gloo needs CPU ones."""
+    if is_dist_avail_and_initialized() and dist.get_backend() == "nccl":
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
+def barrier():
+    """`dist.barrier()` that is a no-op outside of distributed runs."""
+    if not is_dist_avail_and_initialized():
+        return
+    if dist.get_backend() == "nccl":
+        # NCCL barriers must be told which device to use, else torch guesses and may
+        # pick the wrong one (and warns about it).
+        dist.barrier(device_ids=[torch.cuda.current_device()])
+    else:
+        dist.barrier()
+
+
+def all_reduce(tensor, op=dist.ReduceOp.SUM):
+    """In-place all-reduce that is a no-op when running on a single process."""
+    if get_world_size() > 1:
+        dist.all_reduce(tensor, op=op)
+    return tensor
+
+
+def all_gather_cat(tensor):
+    """All-gather `tensor` from every rank and concatenate along dim 0."""
+    world_size = get_world_size()
+    if world_size == 1:
+        return tensor
+    gathered = [torch.empty_like(tensor) for _ in range(world_size)]
+    dist.all_gather(gathered, tensor)
+    return torch.cat(gathered)
+
+
+def unwrap_model(model):
+    """Return the underlying module, whether or not `model` is wrapped in DDP."""
+    return model.module if hasattr(model, "module") else model
+
+
+def match_module_prefix(state_dict, module):
+    """
+    Add or strip the DDP `module.` prefix so `state_dict` lines up with `module`.
+
+    DDP-wrapped modules prefix every key with `module.`. Since we now only wrap in DDP
+    for multi-process runs, a checkpoint written on 2 GPUs must still load into a
+    single-process model (and vice versa). Non-module objects (optimizers, GradScaler)
+    are returned untouched.
+    """
+    if not isinstance(state_dict, dict) or not state_dict:
+        return state_dict
+    target_has_prefix = hasattr(module, "module")
+    source_has_prefix = all(k.startswith("module.") for k in state_dict)
+    if source_has_prefix and not target_has_prefix:
+        return {k[len("module."):]: v for k, v in state_dict.items()}
+    if target_has_prefix and not source_has_prefix:
+        return {"module." + k: v for k, v in state_dict.items()}
+    return state_dict
+
+
+def serializable_args(args):
+    """
+    Turn an `argparse.Namespace` into a plain dict that survives a `weights_only=True`
+    round-trip. torch's safe unpickler only accepts primitives and containers, so any
+    other object (`pathlib.Path` under submitit, `torch.device`, ...) is stringified.
+    """
+    safe = {}
+    for k, v in vars(args).items():
+        safe[k] = v if isinstance(v, (str, int, float, bool, list, tuple, dict, type(None))) else str(v)
+    return safe
+
+
+def sane_num_workers(requested):
+    """
+    Clamp the requested dataloader worker count to the CPUs actually available.
+
+    The defaults in this repo were chosen for 10-core-per-GPU SLURM nodes; Kaggle gives
+    you ~4 vCPUs, where spawning 10 workers per GPU thrashes and can exhaust memory.
+    """
+    available = os.cpu_count() or 1
+    num_workers = max(0, min(requested, available))
+    if num_workers != requested:
+        print(f"Reducing --num_workers from {requested} to {num_workers} "
+              f"({available} CPUs available).")
+    return num_workers
+
+
 def get_world_size():
     if not is_dist_avail_and_initialized():
         return 1
@@ -465,37 +585,61 @@ def setup_for_distributed(is_master):
 
 
 def init_distributed_mode(args):
-    # launched with torch.distributed.launch
+    """
+    Set up `args.rank`, `args.world_size`, `args.gpu`, `args.distributed` and `args.device`.
+
+    Three launch modes are supported:
+      * `torchrun --nproc_per_node=N ...`  (multi-GPU, reads RANK/WORLD_SIZE/LOCAL_RANK)
+      * submitit / SLURM                   (reads SLURM_PROCID & SLURM_NTASKS)
+      * `python main_dino.py`              (single process; this is the Kaggle / Colab case)
+
+    In the single-process case no process group is created at all, so the code also runs
+    on a machine without a GPU, and on platforms where NCCL/gloo are unavailable.
+    """
+    if is_dist_avail_and_initialized():
+        # already initialised, e.g. the script was re-run inside the same notebook kernel
+        return
+
     if 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
+        # launched with torchrun (or the deprecated torch.distributed.launch)
         args.rank = int(os.environ["RANK"])
         args.world_size = int(os.environ['WORLD_SIZE'])
         args.gpu = int(os.environ['LOCAL_RANK'])
-    # launched with submitit on a slurm cluster
+        args.distributed = True
     elif 'SLURM_PROCID' in os.environ:
+        # launched with submitit on a slurm cluster
         args.rank = int(os.environ['SLURM_PROCID'])
-        args.gpu = args.rank % torch.cuda.device_count()
-    # launched naively with `python main_dino.py`
-    # we manually add MASTER_ADDR and MASTER_PORT to env variables
-    elif torch.cuda.is_available():
-        print('Will run the code on one GPU.')
-        args.rank, args.gpu, args.world_size = 0, 0, 1
-        os.environ['MASTER_ADDR'] = '127.0.0.1'
-        os.environ['MASTER_PORT'] = '29500'
+        args.world_size = int(os.environ.get('SLURM_NTASKS', getattr(args, 'world_size', 1)))
+        args.gpu = args.rank % max(torch.cuda.device_count(), 1)
+        args.distributed = True
     else:
-        print('Does not support training without GPU.')
-        sys.exit(1)
+        # launched naively with `python main_dino.py`: single process, no process group
+        args.rank, args.gpu, args.world_size = 0, 0, 1
+        args.distributed = False
 
+    if torch.cuda.is_available():
+        torch.cuda.set_device(args.gpu)
+        args.device = torch.device("cuda", args.gpu)
+    else:
+        args.device = torch.device("cpu")
+        args.gpu = None
+
+    if not args.distributed:
+        print(f"Will run the code on a single process (device: {args.device}).")
+        setup_for_distributed(is_master=True)
+        return
+
+    backend = "nccl" if args.device.type == "cuda" else "gloo"
     dist.init_process_group(
-        backend="nccl",
+        backend=backend,
         init_method=args.dist_url,
         world_size=args.world_size,
         rank=args.rank,
     )
 
-    torch.cuda.set_device(args.gpu)
-    print('| distributed init (rank {}): {}'.format(
-        args.rank, args.dist_url), flush=True)
-    dist.barrier()
+    print('| distributed init (rank {}): {}, backend: {}'.format(
+        args.rank, args.dist_url, backend), flush=True)
+    barrier()
     setup_for_distributed(args.rank == 0)
 
 
@@ -509,45 +653,10 @@ def accuracy(output, target, topk=(1,)):
     return [correct[:k].reshape(-1).float().sum(0) * 100. / batch_size for k in topk]
 
 
-def _no_grad_trunc_normal_(tensor, mean, std, a, b):
-    # Cut & paste from PyTorch official master until it's in a few official releases - RW
-    # Method based on https://people.sc.fsu.edu/~jburkardt/presentations/truncated_normal.pdf
-    def norm_cdf(x):
-        # Computes standard normal cumulative distribution function
-        return (1. + math.erf(x / math.sqrt(2.))) / 2.
-
-    if (mean < a - 2 * std) or (mean > b + 2 * std):
-        warnings.warn("mean is more than 2 std from [a, b] in nn.init.trunc_normal_. "
-                      "The distribution of values may be incorrect.",
-                      stacklevel=2)
-
-    with torch.no_grad():
-        # Values are generated by using a truncated uniform distribution and
-        # then using the inverse CDF for the normal distribution.
-        # Get upper and lower cdf values
-        l = norm_cdf((a - mean) / std)
-        u = norm_cdf((b - mean) / std)
-
-        # Uniformly fill tensor with values from [l, u], then translate to
-        # [2l-1, 2u-1].
-        tensor.uniform_(2 * l - 1, 2 * u - 1)
-
-        # Use inverse cdf transform for normal distribution to get truncated
-        # standard normal
-        tensor.erfinv_()
-
-        # Transform to proper mean, std
-        tensor.mul_(std * math.sqrt(2.))
-        tensor.add_(mean)
-
-        # Clamp to ensure it's in the proper range
-        tensor.clamp_(min=a, max=b)
-        return tensor
-
-
 def trunc_normal_(tensor, mean=0., std=1., a=-2., b=2.):
-    # type: (Tensor, float, float, float, float) -> Tensor
-    return _no_grad_trunc_normal_(tensor, mean, std, a, b)
+    # This used to be a copy of an unreleased torch implementation; it has shipped in
+    # `torch.nn.init` since torch 1.9, so we simply forward to it.
+    return nn.init.trunc_normal_(tensor, mean=mean, std=std, a=a, b=b)
 
 
 class LARS(torch.optim.Optimizer):
@@ -615,7 +724,7 @@ class MultiCropWrapper(nn.Module):
             torch.tensor([inp.shape[-1] for inp in x]),
             return_counts=True,
         )[1], 0)
-        start_idx, output = 0, torch.empty(0).to(x[0].device)
+        start_idx, outputs = 0, []
         for end_idx in idx_crops:
             _out = self.backbone(torch.cat(x[start_idx: end_idx]))
             # The output is a tuple with XCiT model. See:
@@ -623,10 +732,10 @@ class MultiCropWrapper(nn.Module):
             if isinstance(_out, tuple):
                 _out = _out[0]
             # accumulate outputs
-            output = torch.cat((output, _out))
+            outputs.append(_out)
             start_idx = end_idx
         # Run the head forward on the concatenated features.
-        return self.head(output)
+        return self.head(torch.cat(outputs))
 
 
 def get_params_groups(model):
@@ -693,16 +802,12 @@ class PCA():
                 x -= self.mean
             return np.dot(self.dvt, x.T).T
 
-        # input is from torch and is on GPU
-        if x.is_cuda:
-            if self.mean is not None:
-                x -= torch.cuda.FloatTensor(self.mean)
-            return torch.mm(torch.cuda.FloatTensor(self.dvt), x.transpose(0, 1)).transpose(0, 1)
-
-        # input if from torch, on CPU
+        # input is from torch: keep everything on whatever device x already lives on
+        # (`torch.cuda.FloatTensor(...)` is a legacy constructor and is gone in torch 2.x)
         if self.mean is not None:
-            x -= torch.FloatTensor(self.mean)
-        return torch.mm(torch.FloatTensor(self.dvt), x.transpose(0, 1)).transpose(0, 1)
+            x -= torch.as_tensor(self.mean, dtype=x.dtype, device=x.device)
+        dvt = torch.as_tensor(self.dvt, dtype=x.dtype, device=x.device)
+        return torch.mm(dvt, x.transpose(0, 1)).transpose(0, 1)
 
 
 def compute_ap(ranks, nres):
@@ -774,15 +879,16 @@ def compute_map(ranks, gnd, kappas=[]):
 
         try:
             qgndj = np.array(gnd[i]['junk'])
-        except:
+        except KeyError:
             qgndj = np.empty(0)
 
         # sorted positions of positive and junk images (0 based)
-        pos  = np.arange(ranks.shape[0])[np.in1d(ranks[:,i], qgnd)]
-        junk = np.arange(ranks.shape[0])[np.in1d(ranks[:,i], qgndj)]
+        # (`np.in1d` was removed in numpy 2.0 in favour of `np.isin`)
+        pos  = np.arange(ranks.shape[0])[np.isin(ranks[:,i], qgnd)]
+        junk = np.arange(ranks.shape[0])[np.isin(ranks[:,i], qgndj)]
 
-        k = 0;
-        ij = 0;
+        k = 0
+        ij = 0
         if len(junk):
             # decrease positions of positives based on the number of
             # junk images appearing before them
@@ -802,7 +908,7 @@ def compute_map(ranks, gnd, kappas=[]):
         # compute precision @ k
         pos += 1 # get it to 1-based
         for j in np.arange(len(kappas)):
-            kq = min(max(pos), kappas[j]); 
+            kq = min(max(pos), kappas[j])
             prs[i, j] = (pos <= kq).sum() / kq
         pr = pr + prs[i, :]
 

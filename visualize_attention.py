@@ -14,14 +14,11 @@
 import os
 import sys
 import argparse
-import cv2
 import random
 import colorsys
 import requests
 from io import BytesIO
 
-import skimage.io
-from skimage.measure import find_contours
 import matplotlib.pyplot as plt
 from matplotlib.patches import Polygon
 import torch
@@ -36,6 +33,7 @@ import vision_transformer as vits
 
 
 def apply_mask(image, mask, color, alpha=0.5):
+    # noqa: imports of cv2 / skimage happen lazily inside display_instances
     for c in range(3):
         image[:, :, c] = image[:, :, c] * (1 - alpha * mask) + alpha * mask * color[c] * 255
     return image
@@ -53,6 +51,7 @@ def random_colors(N, bright=True):
 
 
 def display_instances(image, mask, fname="test", figsize=(5, 5), blur=False, contour=True, alpha=0.5):
+    from skimage.measure import find_contours
     fig = plt.figure(figsize=figsize, frameon=False)
     ax = plt.Axes(fig, [0., 0., 1., 1.])
     ax.set_axis_off()
@@ -75,6 +74,7 @@ def display_instances(image, mask, fname="test", figsize=(5, 5), blur=False, con
         color = colors[i]
         _mask = mask[i]
         if blur:
+            import cv2
             _mask = cv2.blur(_mask,(10,10))
         # Mask
         masked_image = apply_mask(masked_image, _mask, color, alpha)
@@ -119,7 +119,7 @@ if __name__ == '__main__':
     model.eval()
     model.to(device)
     if os.path.isfile(args.pretrained_weights):
-        state_dict = torch.load(args.pretrained_weights, map_location="cpu")
+        state_dict = utils.torch_load(args.pretrained_weights)
         if args.checkpoint_key is not None and args.checkpoint_key in state_dict:
             print(f"Take key {args.checkpoint_key} in provided checkpoint dict")
             state_dict = state_dict[args.checkpoint_key]
@@ -142,7 +142,7 @@ if __name__ == '__main__':
             url = "dino_vitbase8_pretrain/dino_vitbase8_pretrain.pth"
         if url is not None:
             print("Since no pretrained weights have been provided, we load the reference pretrained DINO weights.")
-            state_dict = torch.hub.load_state_dict_from_url(url="https://dl.fbaipublicfiles.com/dino/" + url)
+            state_dict = utils.torch_load("https://dl.fbaipublicfiles.com/dino/" + url, is_url=True)
             model.load_state_dict(state_dict, strict=True)
         else:
             print("There is no reference weights available for this model => We use random weights.")
@@ -208,6 +208,7 @@ if __name__ == '__main__':
         print(f"{fname} saved.")
 
     if args.threshold is not None:
+        import skimage.io
         image = skimage.io.imread(os.path.join(args.output_dir, "img.png"))
         for j in range(nh):
             display_instances(image, th_attn[j], fname=os.path.join(args.output_dir, "mask_th" + str(args.threshold) + "_head" + str(j) +".png"), blur=False)

@@ -29,6 +29,7 @@ def dino_vits16(pretrained=True, **kwargs):
         state_dict = torch.hub.load_state_dict_from_url(
             url="https://dl.fbaipublicfiles.com/dino/dino_deitsmall16_pretrain/dino_deitsmall16_pretrain.pth",
             map_location="cpu",
+            weights_only=True,
         )
         model.load_state_dict(state_dict, strict=True)
     return model
@@ -44,6 +45,7 @@ def dino_vits8(pretrained=True, **kwargs):
         state_dict = torch.hub.load_state_dict_from_url(
             url="https://dl.fbaipublicfiles.com/dino/dino_deitsmall8_pretrain/dino_deitsmall8_pretrain.pth",
             map_location="cpu",
+            weights_only=True,
         )
         model.load_state_dict(state_dict, strict=True)
     return model
@@ -59,6 +61,7 @@ def dino_vitb16(pretrained=True, **kwargs):
         state_dict = torch.hub.load_state_dict_from_url(
             url="https://dl.fbaipublicfiles.com/dino/dino_vitbase16_pretrain/dino_vitbase16_pretrain.pth",
             map_location="cpu",
+            weights_only=True,
         )
         model.load_state_dict(state_dict, strict=True)
     return model
@@ -74,6 +77,7 @@ def dino_vitb8(pretrained=True, **kwargs):
         state_dict = torch.hub.load_state_dict_from_url(
             url="https://dl.fbaipublicfiles.com/dino/dino_vitbase8_pretrain/dino_vitbase8_pretrain.pth",
             map_location="cpu",
+            weights_only=True,
         )
         model.load_state_dict(state_dict, strict=True)
     return model
@@ -84,12 +88,13 @@ def dino_resnet50(pretrained=True, **kwargs):
     ResNet-50 pre-trained with DINO.
     Achieves 75.3% top-1 accuracy on ImageNet linear evaluation benchmark (requires to train `fc`).
     """
-    model = resnet50(pretrained=False, **kwargs)
+    model = resnet50(weights=None, **kwargs)
     model.fc = torch.nn.Identity()
     if pretrained:
         state_dict = torch.hub.load_state_dict_from_url(
             url="https://dl.fbaipublicfiles.com/dino/dino_resnet50_pretrain/dino_resnet50_pretrain.pth",
             map_location="cpu",
+            weights_only=True,
         )
         model.load_state_dict(state_dict, strict=False)
     return model
@@ -104,6 +109,7 @@ def dino_xcit_small_12_p16(pretrained=True, **kwargs):
         state_dict = torch.hub.load_state_dict_from_url(
             url="https://dl.fbaipublicfiles.com/dino/dino_xcit_small_12_p16_pretrain/dino_xcit_small_12_p16_pretrain.pth",
             map_location="cpu",
+            weights_only=True,
         )
         model.load_state_dict(state_dict, strict=True)
     return model
@@ -118,6 +124,7 @@ def dino_xcit_small_12_p8(pretrained=True, **kwargs):
         state_dict = torch.hub.load_state_dict_from_url(
             url="https://dl.fbaipublicfiles.com/dino/dino_xcit_small_12_p8_pretrain/dino_xcit_small_12_p8_pretrain.pth",
             map_location="cpu",
+            weights_only=True,
         )
         model.load_state_dict(state_dict, strict=True)
     return model
@@ -132,6 +139,7 @@ def dino_xcit_medium_24_p16(pretrained=True, **kwargs):
         state_dict = torch.hub.load_state_dict_from_url(
             url="https://dl.fbaipublicfiles.com/dino/dino_xcit_medium_24_p16_pretrain/dino_xcit_medium_24_p16_pretrain.pth",
             map_location="cpu",
+            weights_only=True,
         )
         model.load_state_dict(state_dict, strict=True)
     return model
@@ -146,6 +154,7 @@ def dino_xcit_medium_24_p8(pretrained=True, **kwargs):
         state_dict = torch.hub.load_state_dict_from_url(
             url="https://dl.fbaipublicfiles.com/dino/dino_xcit_medium_24_p8_pretrain/dino_xcit_medium_24_p8_pretrain.pth",
             map_location="cpu",
+            weights_only=True,
         )
         model.load_state_dict(state_dict, strict=True)
     return model

@@ -20,6 +20,7 @@ from functools import partial
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from utils import trunc_normal_
 
@@ -72,24 +73,35 @@ class Attention(nn.Module):
         head_dim = dim // num_heads
         self.scale = qk_scale or head_dim ** -0.5
 
+        self.attn_drop_rate = attn_drop
         self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
         self.attn_drop = nn.Dropout(attn_drop)
         self.proj = nn.Linear(dim, dim)
         self.proj_drop = nn.Dropout(proj_drop)
 
-    def forward(self, x):
+    def forward(self, x, return_attention=False):
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv[0], qkv[1], qkv[2]
+        q, k, v = qkv.unbind(0)
 
-        attn = (q @ k.transpose(-2, -1)) * self.scale
-        attn = attn.softmax(dim=-1)
-        attn = self.attn_drop(attn)
+        if return_attention:
+            # The fused kernel below never materialises the attention matrix, so we fall
+            # back to the explicit formulation when the caller actually wants to see it.
+            attn = (q @ k.transpose(-2, -1)) * self.scale
+            attn = attn.softmax(dim=-1)
+            return self.attn_drop(attn)
 
-        x = (attn @ v).transpose(1, 2).reshape(B, N, C)
+        # Fused scaled dot-product attention (flash / memory-efficient kernels when available).
+        x = F.scaled_dot_product_attention(
+            q, k, v,
+            dropout_p=self.attn_drop_rate if self.training else 0.,
+            scale=self.scale,
+        )
+
+        x = x.transpose(1, 2).reshape(B, N, C)
         x = self.proj(x)
         x = self.proj_drop(x)
-        return x, attn
+        return x
 
 
 class Block(nn.Module):
@@ -105,9 +117,9 @@ class Block(nn.Module):
         self.mlp = Mlp(in_features=dim, hidden_features=mlp_hidden_dim, act_layer=act_layer, drop=drop)
 
     def forward(self, x, return_attention=False):
-        y, attn = self.attn(self.norm1(x))
         if return_attention:
-            return attn
+            return self.attn(self.norm1(x), return_attention=True)
+        y = self.attn(self.norm1(x))
         x = x + self.drop_path(y)
         x = x + self.drop_path(self.mlp(self.norm2(x)))
         return x
@@ -190,7 +202,7 @@ class VisionTransformer(nn.Module):
             mode='bicubic',
         )
         assert int(w0) == patch_pos_embed.shape[-2] and int(h0) == patch_pos_embed.shape[-1]
-        patch_pos_embed = patch_pos_embed.permute(0, 2, 3, 1).view(1, -1, dim)
+        patch_pos_embed = patch_pos_embed.permute(0, 2, 3, 1).reshape(1, -1, dim)
         return torch.cat((class_pos_embed.unsqueeze(0), patch_pos_embed), dim=1)
 
     def prepare_tokens(self, x):
@@ -273,10 +285,24 @@ class DINOHead(nn.Module):
             layers.append(nn.Linear(hidden_dim, bottleneck_dim))
             self.mlp = nn.Sequential(*layers)
         self.apply(self._init_weights)
-        self.last_layer = nn.utils.weight_norm(nn.Linear(bottleneck_dim, out_dim, bias=False))
-        self.last_layer.weight_g.data.fill_(1)
+        # `nn.utils.weight_norm` is deprecated in favour of the parametrization-based one.
+        # It stores the magnitude/direction as `parametrizations.weight.original{0,1}`
+        # instead of `weight_g`/`weight_v`; `_remap_legacy_weight_norm` below keeps
+        # checkpoints written by the original release loadable.
+        self.last_layer = nn.utils.parametrizations.weight_norm(
+            nn.Linear(bottleneck_dim, out_dim, bias=False))
+        self.last_layer.parametrizations.weight.original0.data.fill_(1)
         if norm_last_layer:
-            self.last_layer.weight_g.requires_grad = False
+            self.last_layer.parametrizations.weight.original0.requires_grad = False
+        self._register_load_state_dict_pre_hook(self._remap_legacy_weight_norm)
+
+    def _remap_legacy_weight_norm(self, state_dict, prefix, *args, **kwargs):
+        """Rename pre-parametrization weight-norm keys so old checkpoints still load."""
+        for old, new in (("weight_g", "original0"), ("weight_v", "original1")):
+            old_key = f"{prefix}last_layer.{old}"
+            new_key = f"{prefix}last_layer.parametrizations.weight.{new}"
+            if old_key in state_dict and new_key not in state_dict:
+                state_dict[new_key] = state_dict.pop(old_key)
 
     def _init_weights(self, m):
         if isinstance(m, nn.Linear):

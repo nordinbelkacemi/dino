@@ -1,0 +1,19 @@
+# DINO — Python 3.12 / CUDA 13 / PyTorch 2.13 stack.
+#
+# For a CUDA 13 build of PyTorch, install torch/torchvision from the cu130 index first:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+# then `pip install -r requirements.txt` for the rest.
+# On Kaggle, torch/torchvision are preinstalled — do not reinstall them.
+
+torch>=2.13,<3
+torchvision>=0.28,<1
+numpy>=2.0            # np.in1d was removed in 2.0; the code uses np.isin
+Pillow>=10            # Image.ANTIALIAS was removed in 10.0; the code uses Image.Resampling.LANCZOS
+
+# Only needed by specific scripts:
+matplotlib            # visualize_attention.py, video_generation.py
+opencv-python         # video_generation.py, eval_video_segmentation.py
+scikit-image          # visualize_attention.py --threshold
+tqdm                  # video_generation.py, eval_video_segmentation.py
+requests              # visualize_attention.py (fetching the demo image)
+submitit              # run_with_submitit.py (SLURM clusters only)

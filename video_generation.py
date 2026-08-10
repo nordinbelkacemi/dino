@@ -30,9 +30,16 @@ import utils
 import vision_transformer as vits
 
 
+def _fourcc(code):
+    # `cv2.VideoWriter_fourcc` is the legacy spelling; newer OpenCV exposes it as a
+    # static method on VideoWriter. Support both rather than pinning an OpenCV version.
+    fn = getattr(cv2, "VideoWriter_fourcc", None) or cv2.VideoWriter.fourcc
+    return fn(*code)
+
+
 FOURCC = {
-    "mp4": cv2.VideoWriter_fourcc(*"MP4V"),
-    "avi": cv2.VideoWriter_fourcc(*"XVID"),
+    "mp4": _fourcc("MP4V"),
+    "avi": _fourcc("XVID"),
 }
 DEVICE = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
 
@@ -248,7 +255,7 @@ class VideoGenerator:
         model.to(DEVICE)
 
         if os.path.isfile(self.args.pretrained_weights):
-            state_dict = torch.load(self.args.pretrained_weights, map_location="cpu")
+            state_dict = utils.torch_load(self.args.pretrained_weights)
             if (
                 self.args.checkpoint_key is not None
                 and self.args.checkpoint_key in state_dict
@@ -283,8 +290,8 @@ class VideoGenerator:
                 print(
                     "Since no pretrained weights have been provided, we load the reference pretrained DINO weights."
                 )
-                state_dict = torch.hub.load_state_dict_from_url(
-                    url="https://dl.fbaipublicfiles.com/dino/" + url
+                state_dict = utils.torch_load(
+                    "https://dl.fbaipublicfiles.com/dino/" + url, is_url=True
                 )
                 model.load_state_dict(state_dict, strict=True)
             else:

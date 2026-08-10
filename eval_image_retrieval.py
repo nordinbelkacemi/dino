@@ -18,7 +18,6 @@ import argparse
 
 import torch
 from torch import nn
-import torch.distributed as dist
 import torch.backends.cudnn as cudnn
 from torchvision import models as torchvision_models
 from torchvision import transforms as pth_transforms
@@ -65,7 +64,8 @@ class OxfordParisDataset(torch.utils.data.Dataset):
             img = Image.open(f)
             img = img.convert('RGB')
         if self.imsize is not None:
-            img.thumbnail((self.imsize, self.imsize), Image.ANTIALIAS)
+            # Image.ANTIALIAS was removed in Pillow 10; LANCZOS is the same filter
+            img.thumbnail((self.imsize, self.imsize), Image.Resampling.LANCZOS)
         if self.transform is not None:
             img = self.transform(img)
         return img, index
@@ -94,7 +94,8 @@ if __name__ == '__main__':
     parser.add_argument('--num_workers', default=10, type=int, help='Number of data loading workers per GPU.')
     parser.add_argument("--dist_url", default="env://", type=str, help="""url used to set up
         distributed training; see https://pytorch.org/docs/stable/distributed.html""")
-    parser.add_argument("--local_rank", default=0, type=int, help="Please ignore and do not set this argument.")
+    parser.add_argument("--local-rank", "--local_rank", default=0, type=int, dest="local_rank",
+        help="Please ignore and do not set this argument.")
     args = parser.parse_args()
 
     utils.init_distributed_mode(args)
@@ -109,20 +110,24 @@ if __name__ == '__main__':
     ])
     dataset_train = OxfordParisDataset(args.data_path, args.dataset, split="train", transform=transform, imsize=args.imsize)
     dataset_query = OxfordParisDataset(args.data_path, args.dataset, split="query", transform=transform, imsize=args.imsize)
-    sampler = torch.utils.data.DistributedSampler(dataset_train, shuffle=False)
+    if args.distributed:
+        sampler = torch.utils.data.DistributedSampler(dataset_train, shuffle=False)
+    else:
+        sampler = torch.utils.data.SequentialSampler(dataset_train)
+    num_workers = utils.sane_num_workers(args.num_workers)
     data_loader_train = torch.utils.data.DataLoader(
         dataset_train,
         sampler=sampler,
         batch_size=1,
-        num_workers=args.num_workers,
-        pin_memory=True,
+        num_workers=num_workers,
+        pin_memory=args.device.type == "cuda",
         drop_last=False,
     )
     data_loader_query = torch.utils.data.DataLoader(
         dataset_query,
         batch_size=1,
-        num_workers=args.num_workers,
-        pin_memory=True,
+        num_workers=num_workers,
+        pin_memory=args.device.type == "cuda",
         drop_last=False,
     )
     print(f"train: {len(dataset_train)} imgs / query: {len(dataset_query)} imgs")
@@ -133,18 +138,18 @@ if __name__ == '__main__':
         print(f"Model {args.arch} {args.patch_size}x{args.patch_size} built.")
     elif "xcit" in args.arch:
         model = torch.hub.load('facebookresearch/xcit:main', args.arch, num_classes=0)
-    elif args.arch in torchvision_models.__dict__.keys():
-        model = torchvision_models.__dict__[args.arch](num_classes=0)
+    elif args.arch in torchvision_models.list_models(module=torchvision_models):
+        model = torchvision_models.get_model(args.arch, num_classes=0)
     else:
         print(f"Architecture {args.arch} non supported")
         sys.exit(1)
     if args.use_cuda:
-        model.cuda()
+        model.to(args.device)
     model.eval()
 
     # load pretrained weights
     if os.path.isfile(args.pretrained_weights):
-        state_dict = torch.load(args.pretrained_weights, map_location="cpu")
+        state_dict = utils.torch_load(args.pretrained_weights)
         if args.checkpoint_key is not None and args.checkpoint_key in state_dict:
             print(f"Take key {args.checkpoint_key} in provided checkpoint dict")
             state_dict = state_dict[args.checkpoint_key]
@@ -156,7 +161,9 @@ if __name__ == '__main__':
         print('Pretrained weights found at {} and loaded with msg: {}'.format(args.pretrained_weights, msg))
     elif args.arch == "vit_small" and args.patch_size == 16:
         print("Since no pretrained weights have been provided, we load pretrained DINO weights on Google Landmark v2.")
-        model.load_state_dict(torch.hub.load_state_dict_from_url(url="https://dl.fbaipublicfiles.com/dino/dino_vitsmall16_googlelandmark_pretrain/dino_vitsmall16_googlelandmark_pretrain.pth"))
+        model.load_state_dict(utils.torch_load(
+            "https://dl.fbaipublicfiles.com/dino/dino_vitsmall16_googlelandmark_pretrain/dino_vitsmall16_googlelandmark_pretrain.pth",
+            is_url=True))
     else:
         print("Warning: We use random weights.")
 
@@ -198,4 +205,4 @@ if __name__ == '__main__':
         mapH, apsH, mprH, prsH = utils.compute_map(ranks, gnd_t, ks)
         print('>> {}: mAP M: {}, H: {}'.format(args.dataset, np.around(mapM*100, decimals=2), np.around(mapH*100, decimals=2)))
         print('>> {}: mP@k{} M: {}, H: {}'.format(args.dataset, np.array(ks), np.around(mprM*100, decimals=2), np.around(mprH*100, decimals=2)))
-    dist.barrier()
+    utils.barrier()

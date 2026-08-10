@@ -18,16 +18,15 @@ import argparse
 
 import torch
 from torch import nn
-import torch.distributed as dist
 import torch.backends.cudnn as cudnn
 from torchvision import models as torchvision_models
 from torchvision import transforms as pth_transforms
+from torchvision.transforms import InterpolationMode
 from PIL import Image, ImageFile
 import numpy as np
 
 import utils
 import vision_transformer as vits
-from eval_knn import extract_features
 
 
 class CopydaysDataset():
@@ -152,17 +151,20 @@ def is_image_file(s):
 @torch.no_grad()
 def extract_features(image_list, model, args):
     transform = pth_transforms.Compose([
-        pth_transforms.Resize((args.imsize, args.imsize), interpolation=3),
+        pth_transforms.Resize((args.imsize, args.imsize), interpolation=InterpolationMode.BICUBIC),
         pth_transforms.ToTensor(),
         pth_transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
     ])
     tempdataset = ImgListDataset(image_list, transform=transform)
     data_loader = torch.utils.data.DataLoader(tempdataset, batch_size=args.batch_size_per_gpu,
-        num_workers=args.num_workers, drop_last=False,
-        sampler=torch.utils.data.DistributedSampler(tempdataset, shuffle=False))
+        num_workers=utils.sane_num_workers(args.num_workers), drop_last=False,
+        sampler=torch.utils.data.DistributedSampler(tempdataset, shuffle=False)
+                if args.distributed else torch.utils.data.SequentialSampler(tempdataset))
     features = None
+    device = next(model.parameters()).device
     for samples, index in utils.MetricLogger(delimiter="  ").log_every(data_loader, 10):
-        samples, index = samples.cuda(non_blocking=True), index.cuda(non_blocking=True)
+        samples = samples.to(device, non_blocking=True)
+        index = index.to(device, non_blocking=True)
         feats = model.get_intermediate_layers(samples, n=1)[0].clone()
 
         cls_output_token = feats[:, 0, :]  #  [CLS] token
@@ -175,31 +177,19 @@ def extract_features(image_list, model, args):
         feats = torch.cat((cls_output_token, feats), dim=1)
 
         # init storage feature matrix
-        if dist.get_rank() == 0 and features is None:
+        if utils.get_rank() == 0 and features is None:
             features = torch.zeros(len(data_loader.dataset), feats.shape[-1])
-            if args.use_cuda:
-                features = features.cuda(non_blocking=True)
+            if args.use_cuda and device.type == "cuda":
+                features = features.to(device, non_blocking=True)
 
-        # get indexes from all processes
-        y_all = torch.empty(dist.get_world_size(), index.size(0), dtype=index.dtype, device=index.device)
-        y_l = list(y_all.unbind(0))
-        y_all_reduce = torch.distributed.all_gather(y_l, index, async_op=True)
-        y_all_reduce.wait()
-        index_all = torch.cat(y_l)
-
-        # share features between processes
-        feats_all = torch.empty(dist.get_world_size(), feats.size(0), feats.size(1),
-                                dtype=feats.dtype, device=feats.device)
-        output_l = list(feats_all.unbind(0))
-        output_all_reduce = torch.distributed.all_gather(output_l, feats, async_op=True)
-        output_all_reduce.wait()
+        # share indexes and features between processes (no-ops on a single process)
+        index_all = utils.all_gather_cat(index)
+        feats_all = utils.all_gather_cat(feats)
 
         # update storage feature matrix
-        if dist.get_rank() == 0:
-            if args.use_cuda:
-                features.index_copy_(0, index_all, torch.cat(output_l))
-            else:
-                features.index_copy_(0, index_all.cpu(), torch.cat(output_l).cpu())
+        if utils.get_rank() == 0:
+            features.index_copy_(0, index_all.to(features.device),
+                                 feats_all.to(features.device, dtype=features.dtype))
     return features  # features is still None for every rank which is not 0 (main)
 
 
@@ -223,7 +213,8 @@ if __name__ == '__main__':
     parser.add_argument('--num_workers', default=10, type=int, help='Number of data loading workers per GPU.')
     parser.add_argument("--dist_url", default="env://", type=str, help="""url used to set up
         distributed training; see https://pytorch.org/docs/stable/distributed.html""")
-    parser.add_argument("--local_rank", default=0, type=int, help="Please ignore and do not set this argument.")
+    parser.add_argument("--local-rank", "--local_rank", default=0, type=int, dest="local_rank",
+        help="Please ignore and do not set this argument.")
     args = parser.parse_args()
 
     utils.init_distributed_mode(args)
@@ -239,7 +230,7 @@ if __name__ == '__main__':
         print(f"Architecture {args.arch} non supported")
         sys.exit(1)
     if args.use_cuda:
-        model.cuda()
+        model.to(args.device)
     model.eval()
     utils.load_pretrained_weights(model, args.pretrained_weights, args.checkpoint_key, args.arch, args.patch_size)
 
@@ -293,9 +284,10 @@ if __name__ == '__main__':
 
         # similarity
         similarity = torch.mm(queries, database.T)
-        distances, indices = similarity.topk(20, largest=True, sorted=True)
+        # cannot retrieve more neighbours than there are database images
+        distances, indices = similarity.topk(min(20, database.shape[0]), largest=True, sorted=True)
 
         # evaluate
         retrieved = dataset.eval_result(indices, distances)
-    dist.barrier()
+    utils.barrier()
 

@@ -21,32 +21,52 @@ import json
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
 import torch
 import torch.nn as nn
-import torch.distributed as dist
 import torch.backends.cudnn as cudnn
 import torch.nn.functional as F
 from torchvision import datasets, transforms
+from torchvision.transforms import InterpolationMode
 from torchvision import models as torchvision_models
 
 import utils
 import vision_transformer as vits
 from vision_transformer import DINOHead
 
-torchvision_archs = sorted(name for name in torchvision_models.__dict__
-    if name.islower() and not name.startswith("__")
-    and callable(torchvision_models.__dict__[name]))
+# Only the classification models expose the `.fc` attribute this script relies on,
+# so we deliberately exclude the detection/segmentation/video entries.
+torchvision_archs = sorted(torchvision_models.list_models(module=torchvision_models))
+
+_xcit_archs = None
+
+
+def get_xcit_archs():
+    """
+    List the XCiT architectures available through torch.hub.
+
+    This is looked up lazily and failures are non-fatal: it needs network access, which
+    Kaggle notebooks do not have unless the session is explicitly set to "Internet on".
+    Previously this ran at import time and made the whole script unusable when offline.
+    """
+    global _xcit_archs
+    if _xcit_archs is None:
+        try:
+            _xcit_archs = list(torch.hub.list("facebookresearch/xcit:main"))
+        except Exception as e:
+            print(f"Could not reach torch.hub to list XCiT architectures ({e}). "
+                  "XCiT backbones will be unavailable.")
+            _xcit_archs = []
+    return _xcit_archs
+
 
 def get_args_parser():
     parser = argparse.ArgumentParser('DINO', add_help=False)
 
     # Model parameters
     parser.add_argument('--arch', default='vit_small', type=str,
-        choices=['vit_tiny', 'vit_small', 'vit_base', 'xcit', 'deit_tiny', 'deit_small'] \
-                + torchvision_archs + torch.hub.list("facebookresearch/xcit:main"),
         help="""Name of architecture to train. For quick experiments with ViTs,
-        we recommend using vit_tiny or vit_small.""")
+        we recommend using vit_tiny or vit_small. Supported: vit_tiny/vit_small/vit_base,
+        any torchvision classification model, or any XCiT model from torch.hub.""")
     parser.add_argument('--patch_size', default=16, type=int, help="""Size in pixels
         of input square patches - default 16 (for 16x16 patches). Using smaller
         values leads to better performance but requires more memory. Applies only
@@ -125,7 +145,8 @@ def get_args_parser():
     parser.add_argument('--num_workers', default=10, type=int, help='Number of data loading workers per GPU.')
     parser.add_argument("--dist_url", default="env://", type=str, help="""url used to set up
         distributed training; see https://pytorch.org/docs/stable/distributed.html""")
-    parser.add_argument("--local_rank", default=0, type=int, help="Please ignore and do not set this argument.")
+    parser.add_argument("--local-rank", "--local_rank", default=0, type=int, dest="local_rank",
+        help="Please ignore and do not set this argument.")
     return parser
 
 
@@ -135,6 +156,9 @@ def train_dino(args):
     print("git:\n  {}\n".format(utils.get_sha()))
     print("\n".join("%s: %s" % (k, str(v)) for k, v in sorted(dict(vars(args)).items())))
     cudnn.benchmark = True
+    # Use TF32 for fp32 matmuls on Ampere and newer: same convergence, noticeably faster.
+    # It is ignored on older cards (e.g. the T4s Kaggle hands out).
+    torch.set_float32_matmul_precision("high")
 
     # ============ preparing data ... ============
     transform = DataAugmentationDINO(
@@ -143,16 +167,28 @@ def train_dino(args):
         args.local_crops_number,
     )
     dataset = datasets.ImageFolder(args.data_path, transform=transform)
-    sampler = torch.utils.data.DistributedSampler(dataset, shuffle=True)
+    if args.distributed:
+        sampler = torch.utils.data.DistributedSampler(dataset, shuffle=True)
+    else:
+        # DistributedSampler requires an initialised process group, which we do not
+        # create for single-process runs (e.g. a Kaggle notebook).
+        sampler = torch.utils.data.RandomSampler(dataset)
+    num_workers = utils.sane_num_workers(args.num_workers)
     data_loader = torch.utils.data.DataLoader(
         dataset,
         sampler=sampler,
         batch_size=args.batch_size_per_gpu,
-        num_workers=args.num_workers,
-        pin_memory=True,
+        num_workers=num_workers,
+        pin_memory=args.device.type == "cuda",
         drop_last=True,
+        persistent_workers=num_workers > 0,
     )
     print(f"Data loaded: there are {len(dataset)} images.")
+    if len(data_loader) == 0:
+        raise ValueError(
+            f"The data loader is empty: {len(dataset)} images with batch size "
+            f"{args.batch_size_per_gpu} and drop_last=True leaves no full batch. "
+            "Use a smaller --batch_size_per_gpu or more data.")
 
     # ============ building student and teacher networks ... ============
     # we changed the name DeiT-S for ViT-S to avoid confusions
@@ -165,19 +201,23 @@ def train_dino(args):
         )
         teacher = vits.__dict__[args.arch](patch_size=args.patch_size)
         embed_dim = student.embed_dim
-    # if the network is a XCiT
-    elif args.arch in torch.hub.list("facebookresearch/xcit:main"):
+    # then we check if the architecture is in torchvision models
+    elif args.arch in torchvision_archs:
+        student = torchvision_models.get_model(args.arch)
+        teacher = torchvision_models.get_model(args.arch)
+        embed_dim = student.fc.weight.shape[1]
+    # otherwise it may be a XCiT. This branch is last because it is the only one that
+    # needs network access, and we would rather not reach for it unnecessarily.
+    elif args.arch in get_xcit_archs():
         student = torch.hub.load('facebookresearch/xcit:main', args.arch,
                                  pretrained=False, drop_path_rate=args.drop_path_rate)
         teacher = torch.hub.load('facebookresearch/xcit:main', args.arch, pretrained=False)
         embed_dim = student.embed_dim
-    # otherwise, we check if the architecture is in torchvision models
-    elif args.arch in torchvision_models.__dict__.keys():
-        student = torchvision_models.__dict__[args.arch]()
-        teacher = torchvision_models.__dict__[args.arch]()
-        embed_dim = student.fc.weight.shape[1]
     else:
-        print(f"Unknow architecture: {args.arch}")
+        raise ValueError(
+            f"Unknown architecture: {args.arch}. Available: "
+            f"{sorted(vits.__dict__.keys() & {'vit_tiny', 'vit_small', 'vit_base'})}, "
+            f"{len(torchvision_archs)} torchvision models, and any XCiT model from torch.hub.")
 
     # multi-crop wrapper handles forward with inputs of different resolutions
     student = utils.MultiCropWrapper(student, DINOHead(
@@ -190,22 +230,27 @@ def train_dino(args):
         teacher,
         DINOHead(embed_dim, args.out_dim, args.use_bn_in_head),
     )
-    # move networks to gpu
-    student, teacher = student.cuda(), teacher.cuda()
-    # synchronize batch norms (if any)
-    if utils.has_batchnorms(student):
+    # move networks to the selected device
+    student, teacher = student.to(args.device), teacher.to(args.device)
+    # DDP wants device_ids only for single-device CUDA modules; it must stay None on CPU
+    ddp_device_ids = [args.gpu] if args.device.type == "cuda" else None
+    # synchronize batch norms (if any). SyncBatchNorm is CUDA-only, so on CPU we keep
+    # the plain BatchNorm layers rather than failing outright.
+    if utils.has_batchnorms(student) and args.distributed and args.device.type == "cuda":
         student = nn.SyncBatchNorm.convert_sync_batchnorm(student)
         teacher = nn.SyncBatchNorm.convert_sync_batchnorm(teacher)
 
         # we need DDP wrapper to have synchro batch norms working...
-        teacher = nn.parallel.DistributedDataParallel(teacher, device_ids=[args.gpu])
+        teacher = nn.parallel.DistributedDataParallel(teacher, device_ids=ddp_device_ids)
         teacher_without_ddp = teacher.module
     else:
         # teacher_without_ddp and teacher are the same thing
         teacher_without_ddp = teacher
-    student = nn.parallel.DistributedDataParallel(student, device_ids=[args.gpu])
+    if args.distributed:
+        student = nn.parallel.DistributedDataParallel(student, device_ids=ddp_device_ids)
     # teacher and student start with the same weights
-    teacher_without_ddp.load_state_dict(student.module.state_dict())
+    student_without_ddp = utils.unwrap_model(student)
+    teacher_without_ddp.load_state_dict(student_without_ddp.state_dict())
     # there is no backpropagation through the teacher, so no need for gradients
     for p in teacher.parameters():
         p.requires_grad = False
@@ -219,7 +264,7 @@ def train_dino(args):
         args.teacher_temp,
         args.warmup_teacher_temp_epochs,
         args.epochs,
-    ).cuda()
+    ).to(args.device)
 
     # ============ preparing optimizer ... ============
     params_groups = utils.get_params_groups(student)
@@ -232,7 +277,10 @@ def train_dino(args):
     # for mixed precision training
     fp16_scaler = None
     if args.use_fp16:
-        fp16_scaler = torch.cuda.amp.GradScaler()
+        if args.device.type == "cuda":
+            fp16_scaler = torch.amp.GradScaler("cuda")
+        else:
+            print("--use_fp16 is only supported on CUDA; falling back to full precision.")
 
     # ============ init schedulers ... ============
     lr_schedule = utils.cosine_scheduler(
@@ -267,7 +315,8 @@ def train_dino(args):
     start_time = time.time()
     print("Starting DINO training !")
     for epoch in range(start_epoch, args.epochs):
-        data_loader.sampler.set_epoch(epoch)
+        if isinstance(sampler, torch.utils.data.DistributedSampler):
+            sampler.set_epoch(epoch)
 
         # ============ training one epoch of DINO ... ============
         train_stats = train_one_epoch(student, teacher, teacher_without_ddp, dino_loss,
@@ -280,7 +329,9 @@ def train_dino(args):
             'teacher': teacher.state_dict(),
             'optimizer': optimizer.state_dict(),
             'epoch': epoch + 1,
-            'args': args,
+            # stored as a plain dict rather than an argparse.Namespace so that the
+            # checkpoint stays loadable under torch's `weights_only=True` default
+            'args': utils.serializable_args(args),
             'dino_loss': dino_loss.state_dict(),
         }
         if fp16_scaler is not None:
@@ -307,14 +358,16 @@ def train_one_epoch(student, teacher, teacher_without_ddp, dino_loss, data_loade
         # update weight decay and learning rate according to their schedule
         it = len(data_loader) * epoch + it  # global training iteration
         for i, param_group in enumerate(optimizer.param_groups):
-            param_group["lr"] = lr_schedule[it]
+            # cast to float: numpy scalars would end up in the optimizer state dict and
+            # make the checkpoint unreadable under torch's `weights_only=True` default
+            param_group["lr"] = float(lr_schedule[it])
             if i == 0:  # only the first group is regularized
-                param_group["weight_decay"] = wd_schedule[it]
+                param_group["weight_decay"] = float(wd_schedule[it])
 
-        # move images to gpu
-        images = [im.cuda(non_blocking=True) for im in images]
+        # move images to the training device
+        images = [im.to(args.device, non_blocking=True) for im in images]
         # teacher and student forward passes + compute dino loss
-        with torch.cuda.amp.autocast(fp16_scaler is not None):
+        with torch.amp.autocast(args.device.type, enabled=fp16_scaler is not None):
             teacher_output = teacher(images[:2])  # only the 2 global views pass through the teacher
             student_output = student(images)
             loss = dino_loss(student_output, teacher_output, epoch)
@@ -346,11 +399,13 @@ def train_one_epoch(student, teacher, teacher_without_ddp, dino_loss, data_loade
         # EMA update for the teacher
         with torch.no_grad():
             m = momentum_schedule[it]  # momentum parameter
-            for param_q, param_k in zip(student.module.parameters(), teacher_without_ddp.parameters()):
+            student_params = utils.unwrap_model(student).parameters()
+            for param_q, param_k in zip(student_params, teacher_without_ddp.parameters()):
                 param_k.data.mul_(m).add_((1 - m) * param_q.detach().data)
 
         # logging
-        torch.cuda.synchronize()
+        if args.device.type == "cuda":
+            torch.cuda.synchronize()
         metric_logger.update(loss=loss.item())
         metric_logger.update(lr=optimizer.param_groups[0]["lr"])
         metric_logger.update(wd=optimizer.param_groups[0]["weight_decay"])
@@ -409,8 +464,8 @@ class DINOLoss(nn.Module):
         Update center used for teacher output.
         """
         batch_center = torch.sum(teacher_output, dim=0, keepdim=True)
-        dist.all_reduce(batch_center)
-        batch_center = batch_center / (len(teacher_output) * dist.get_world_size())
+        utils.all_reduce(batch_center)
+        batch_center = batch_center / (len(teacher_output) * utils.get_world_size())
 
         # ema update
         self.center = self.center * self.center_momentum + batch_center * (1 - self.center_momentum)
@@ -433,14 +488,14 @@ class DataAugmentationDINO(object):
 
         # first global crop
         self.global_transfo1 = transforms.Compose([
-            transforms.RandomResizedCrop(224, scale=global_crops_scale, interpolation=Image.BICUBIC),
+            transforms.RandomResizedCrop(224, scale=global_crops_scale, interpolation=InterpolationMode.BICUBIC),
             flip_and_color_jitter,
             utils.GaussianBlur(1.0),
             normalize,
         ])
         # second global crop
         self.global_transfo2 = transforms.Compose([
-            transforms.RandomResizedCrop(224, scale=global_crops_scale, interpolation=Image.BICUBIC),
+            transforms.RandomResizedCrop(224, scale=global_crops_scale, interpolation=InterpolationMode.BICUBIC),
             flip_and_color_jitter,
             utils.GaussianBlur(0.1),
             utils.Solarization(0.2),
@@ -449,7 +504,7 @@ class DataAugmentationDINO(object):
         # transformation for the local small crops
         self.local_crops_number = local_crops_number
         self.local_transfo = transforms.Compose([
-            transforms.RandomResizedCrop(96, scale=local_crops_scale, interpolation=Image.BICUBIC),
+            transforms.RandomResizedCrop(96, scale=local_crops_scale, interpolation=InterpolationMode.BICUBIC),
             flip_and_color_jitter,
             utils.GaussianBlur(p=0.5),
             normalize,

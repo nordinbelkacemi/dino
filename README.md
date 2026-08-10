@@ -154,15 +154,35 @@ resnet50 = torch.hub.load('facebookresearch/dino:main', 'dino_resnet50')
 ## Training
 
 ### Documentation
-Please install [PyTorch](https://pytorch.org/) and download the [ImageNet](https://imagenet.stanford.edu/) dataset. This codebase has been developed with python version 3.6, PyTorch version 1.7.1, CUDA 11.0 and torchvision 0.8.2. The exact arguments to reproduce the models presented in our paper can be found in the `args` column of the [pretrained models section](https://github.com/facebookresearch/dino#pretrained-models). For a glimpse at the full documentation of DINO training please run:
+Please install [PyTorch](https://pytorch.org/) and download the [ImageNet](https://imagenet.stanford.edu/) dataset. This codebase has been ported to python 3.12, PyTorch 2.13, CUDA 13 and torchvision 0.28 (it was originally developed against python 3.6 / PyTorch 1.7.1 / CUDA 11.0 / torchvision 0.8.2). See [Running on a single GPU or on Kaggle](#running-on-a-single-gpu-or-on-kaggle) below. The exact arguments to reproduce the models presented in our paper can be found in the `args` column of the [pretrained models section](https://github.com/facebookresearch/dino#pretrained-models). For a glimpse at the full documentation of DINO training please run:
 ```
 python main_dino.py --help
 ```
 
+### Running on a single GPU or on Kaggle
+The scripts no longer require SLURM, multiple GPUs, or `torch.distributed.launch`. Running a
+script directly uses a single process on whatever device is available (CUDA, else CPU), so a
+Kaggle notebook needs nothing more than:
+```
+!python main_dino.py --arch vit_small --data_path /kaggle/input/your-dataset/train \
+    --output_dir /kaggle/working/dino --epochs 20 --batch_size_per_gpu 32
+```
+Notes for Kaggle specifically:
+* **Both GPUs.** On a 2×T4 session, use `torchrun` (`torch.distributed.launch` is deprecated):
+  `!torchrun --nproc_per_node=2 main_dino.py ...`
+* **Internet off.** XCiT backbones are fetched from `torch.hub` and are unavailable when the
+  session has no internet; every other architecture works offline. Pretrained DINO weights
+  also need internet — otherwise pass `--pretrained_weights` pointing at a Kaggle dataset.
+* **Workers.** `--num_workers` is clamped to the CPUs actually available (Kaggle gives ~4),
+  so the SLURM-oriented default of 10 will not thrash.
+* **Checkpoints.** Write them under `/kaggle/working` so they survive the session, and note
+  that `--saveckp_freq` keeps a copy per N epochs against the 20 GB output limit.
+* **`--use_fp16`** requires CUDA and is ignored on CPU. T4s support fp16 but not bf16.
+
 ### Vanilla DINO training :sauropod:
 Run DINO with ViT-small network on a single node with 8 GPUs for 100 epochs with the following command. Training time is 1.75 day and the resulting checkpoint should reach 69.3% on k-NN eval and 74.0% on linear eval. We provide [training](https://dl.fbaipublicfiles.com/dino/example_runs_logs/dino_vanilla_deitsmall16_log.txt) and [linear evaluation](https://dl.fbaipublicfiles.com/dino/example_runs_logs/dino_vanilla_deitsmall16_eval.txt) logs (with batch size 256 at evaluation time) for this run to help reproducibility.
 ```
-python -m torch.distributed.launch --nproc_per_node=8 main_dino.py --arch vit_small --data_path /path/to/imagenet/train --output_dir /path/to/saving_dir
+torchrun --nproc_per_node=8 main_dino.py --arch vit_small --data_path /path/to/imagenet/train --output_dir /path/to/saving_dir
 ```
 
 ### Multi-node training
@@ -204,7 +224,7 @@ The resulting pretrained model should reach 73.3% on k-NN eval and 76.0% on line
 ### ResNet-50 and other convnets trainings
 This code also works for training DINO on convolutional networks, like ResNet-50 for example. We highly recommend to adapt some optimization arguments in this case. For example following is a command to train DINO on ResNet-50 on a single node with 8 GPUs for 100 epochs. We provide [training logs](https://dl.fbaipublicfiles.com/dino/example_runs_logs/dino_rn50_log.txt) and [final checkpoint](https://dl.fbaipublicfiles.com/dino/example_runs_logs/dino_rn50_checkpoint.pth) for this run.
 ```
-python -m torch.distributed.launch --nproc_per_node=8 main_dino.py --arch resnet50 --optimizer sgd --lr 0.03 --weight_decay 1e-4 --weight_decay_end 1e-4 --global_crops_scale 0.14 1 --local_crops_scale 0.05 0.14 --data_path /path/to/imagenet/train --output_dir /path/to/saving_dir
+torchrun --nproc_per_node=8 main_dino.py --arch resnet50 --optimizer sgd --lr 0.03 --weight_decay 1e-4 --weight_decay_end 1e-4 --global_crops_scale 0.14 1 --local_crops_scale 0.05 0.14 --data_path /path/to/imagenet/train --output_dir /path/to/saving_dir
 ```
 
 ## Self-attention visualization
@@ -250,17 +270,17 @@ python video_generation.py --input_path output/attention \
 ## Evaluation: k-NN classification on ImageNet
 To evaluate a simple k-NN classifier with a single GPU on a pre-trained model, run:
 ```
-python -m torch.distributed.launch --nproc_per_node=1 eval_knn.py --data_path /path/to/imagenet
+torchrun --nproc_per_node=1 eval_knn.py --data_path /path/to/imagenet
 ```
 If you choose not to specify `--pretrained_weights`, then DINO reference weights are used by default. If you want instead to evaluate checkpoints from a run of your own, you can run for example:
 ```
-python -m torch.distributed.launch --nproc_per_node=1 eval_knn.py --pretrained_weights /path/to/checkpoint.pth --checkpoint_key teacher --data_path /path/to/imagenet 
+torchrun --nproc_per_node=1 eval_knn.py --pretrained_weights /path/to/checkpoint.pth --checkpoint_key teacher --data_path /path/to/imagenet 
 ```
 
 ## Evaluation: Linear classification on ImageNet
 To train a supervised linear classifier on frozen weights on a single node with 8 gpus, run:
 ```
-python -m torch.distributed.launch --nproc_per_node=8 eval_linear.py --data_path /path/to/imagenet
+torchrun --nproc_per_node=8 eval_linear.py --data_path /path/to/imagenet
 ```
 
 We release the logs and weights from evaluating the different models:
@@ -349,7 +369,7 @@ python eval_linear.py --evaluate --arch resnet50 --data_path /path/to/imagenet/t
 ```
 
 ## Evaluation: DAVIS 2017 Video object segmentation
-Please verify that you're using pytorch version 1.7.1 since we are not able to reproduce the results with most recent pytorch 1.8.1 at the moment.
+These numbers were originally produced with pytorch 1.7.1. The port to pytorch 2.13 keeps the model definitions and the published checkpoints bit-compatible, but exact reproduction of the last decimal place across such a large version jump is not guaranteed.
 
 **Step 1: Prepare DAVIS 2017 data**  
 ```
@@ -376,12 +396,12 @@ Step 2: Image retrieval (if you do not specify weights with `--pretrained_weight
 
 Paris:
 ```
-python -m torch.distributed.launch --use_env --nproc_per_node=1 eval_image_retrieval.py --imsize 512 --multiscale 1 --data_path /path/to/revisited_paris_oxford/ --dataset rparis6k
+torchrun --nproc_per_node=1 eval_image_retrieval.py --imsize 512 --multiscale 1 --data_path /path/to/revisited_paris_oxford/ --dataset rparis6k
 ```
 
 Oxford:
 ```
-python -m torch.distributed.launch --use_env --nproc_per_node=1 eval_image_retrieval.py --imsize 224 --multiscale 0 --data_path /path/to/revisited_paris_oxford/ --dataset roxford5k
+torchrun --nproc_per_node=1 eval_image_retrieval.py --imsize 224 --multiscale 0 --data_path /path/to/revisited_paris_oxford/ --dataset roxford5k
 ```
 
 ## Evaluation: Copy detection on Copydays
@@ -392,7 +412,7 @@ In our paper, we use 10k random images from YFCC100M as distractors and 20k rand
 
 Step 3: Run copy detection:
 ```
-python -m torch.distributed.launch --use_env --nproc_per_node=1 eval_copy_detection.py --data_path /path/to/copydays/ --whitening_path /path/to/whitening_data/ --distractors_path /path/to/distractors/
+torchrun --nproc_per_node=1 eval_copy_detection.py --data_path /path/to/copydays/ --whitening_path /path/to/whitening_data/ --distractors_path /path/to/distractors/
 ```
 We report result on the strong subset. For example in the stdout from the command above we get: `eval on strong mAP=0.858`.
 

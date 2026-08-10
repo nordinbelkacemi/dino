@@ -12,16 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+import sys
 import argparse
 import json
 from pathlib import Path
 
 import torch
 from torch import nn
-import torch.distributed as dist
 import torch.backends.cudnn as cudnn
 from torchvision import datasets
 from torchvision import transforms as pth_transforms
+from torchvision.transforms import InterpolationMode
 from torchvision import models as torchvision_models
 
 import utils
@@ -30,6 +31,7 @@ import vision_transformer as vits
 
 def eval_linear(args):
     utils.init_distributed_mode(args)
+    Path(args.output_dir).mkdir(parents=True, exist_ok=True)
     print("git:\n  {}\n".format(utils.get_sha()))
     print("\n".join("%s: %s" % (k, str(v)) for k, v in sorted(dict(vars(args)).items())))
     cudnn.benchmark = True
@@ -44,41 +46,47 @@ def eval_linear(args):
         model = torch.hub.load('facebookresearch/xcit:main', args.arch, num_classes=0)
         embed_dim = model.embed_dim
     # otherwise, we check if the architecture is in torchvision models
-    elif args.arch in torchvision_models.__dict__.keys():
-        model = torchvision_models.__dict__[args.arch]()
+    elif args.arch in torchvision_models.list_models(module=torchvision_models):
+        model = torchvision_models.get_model(args.arch)
         embed_dim = model.fc.weight.shape[1]
         model.fc = nn.Identity()
     else:
         print(f"Unknow architecture: {args.arch}")
         sys.exit(1)
-    model.cuda()
+    model.to(args.device)
     model.eval()
     # load weights to evaluate
     utils.load_pretrained_weights(model, args.pretrained_weights, args.checkpoint_key, args.arch, args.patch_size)
     print(f"Model {args.arch} built.")
+    is_vit = args.arch in vits.__dict__.keys() or "vit" in args.arch
 
     linear_classifier = LinearClassifier(embed_dim, num_labels=args.num_labels)
-    linear_classifier = linear_classifier.cuda()
-    linear_classifier = nn.parallel.DistributedDataParallel(linear_classifier, device_ids=[args.gpu])
+    linear_classifier = linear_classifier.to(args.device)
+    if args.distributed:
+        linear_classifier = nn.parallel.DistributedDataParallel(
+            linear_classifier,
+            device_ids=[args.gpu] if args.device.type == "cuda" else None)
 
     # ============ preparing data ... ============
     val_transform = pth_transforms.Compose([
-        pth_transforms.Resize(256, interpolation=3),
+        pth_transforms.Resize(256, interpolation=InterpolationMode.BICUBIC),
         pth_transforms.CenterCrop(224),
         pth_transforms.ToTensor(),
         pth_transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
     ])
+    num_workers = utils.sane_num_workers(args.num_workers)
     dataset_val = datasets.ImageFolder(os.path.join(args.data_path, "val"), transform=val_transform)
     val_loader = torch.utils.data.DataLoader(
         dataset_val,
         batch_size=args.batch_size_per_gpu,
-        num_workers=args.num_workers,
-        pin_memory=True,
+        num_workers=num_workers,
+        pin_memory=args.device.type == "cuda",
     )
 
     if args.evaluate:
         utils.load_pretrained_linear_weights(linear_classifier, args.arch, args.patch_size)
-        test_stats = validate_network(val_loader, model, linear_classifier, args.n_last_blocks, args.avgpool_patchtokens)
+        test_stats = validate_network(val_loader, model, linear_classifier, args.n_last_blocks,
+                                      args.avgpool_patchtokens, is_vit, args.device)
         print(f"Accuracy of the network on the {len(dataset_val)} test images: {test_stats['acc1']:.1f}%")
         return
 
@@ -89,13 +97,16 @@ def eval_linear(args):
         pth_transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
     ])
     dataset_train = datasets.ImageFolder(os.path.join(args.data_path, "train"), transform=train_transform)
-    sampler = torch.utils.data.distributed.DistributedSampler(dataset_train)
+    if args.distributed:
+        sampler = torch.utils.data.distributed.DistributedSampler(dataset_train)
+    else:
+        sampler = torch.utils.data.RandomSampler(dataset_train)
     train_loader = torch.utils.data.DataLoader(
         dataset_train,
         sampler=sampler,
         batch_size=args.batch_size_per_gpu,
-        num_workers=args.num_workers,
-        pin_memory=True,
+        num_workers=num_workers,
+        pin_memory=args.device.type == "cuda",
     )
     print(f"Data loaded with {len(dataset_train)} train and {len(dataset_val)} val imgs.")
 
@@ -121,15 +132,18 @@ def eval_linear(args):
     best_acc = to_restore["best_acc"]
 
     for epoch in range(start_epoch, args.epochs):
-        train_loader.sampler.set_epoch(epoch)
+        if isinstance(sampler, torch.utils.data.distributed.DistributedSampler):
+            sampler.set_epoch(epoch)
 
-        train_stats = train(model, linear_classifier, optimizer, train_loader, epoch, args.n_last_blocks, args.avgpool_patchtokens)
+        train_stats = train(model, linear_classifier, optimizer, train_loader, epoch,
+                            args.n_last_blocks, args.avgpool_patchtokens, is_vit, args.device)
         scheduler.step()
 
         log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
                      'epoch': epoch}
         if epoch % args.val_freq == 0 or epoch == args.epochs - 1:
-            test_stats = validate_network(val_loader, model, linear_classifier, args.n_last_blocks, args.avgpool_patchtokens)
+            test_stats = validate_network(val_loader, model, linear_classifier, args.n_last_blocks,
+                                          args.avgpool_patchtokens, is_vit, args.device)
             print(f"Accuracy at epoch {epoch} of the network on the {len(dataset_val)} test images: {test_stats['acc1']:.1f}%")
             best_acc = max(best_acc, test_stats["acc1"])
             print(f'Max accuracy so far: {best_acc:.2f}%')
@@ -150,19 +164,20 @@ def eval_linear(args):
                 "Top-1 test accuracy: {acc:.1f}".format(acc=best_acc))
 
 
-def train(model, linear_classifier, optimizer, loader, epoch, n, avgpool):
+def train(model, linear_classifier, optimizer, loader, epoch, n, avgpool, is_vit, device):
     linear_classifier.train()
     metric_logger = utils.MetricLogger(delimiter="  ")
     metric_logger.add_meter('lr', utils.SmoothedValue(window_size=1, fmt='{value:.6f}'))
     header = 'Epoch: [{}]'.format(epoch)
+    criterion = nn.CrossEntropyLoss()
     for (inp, target) in metric_logger.log_every(loader, 20, header):
-        # move to gpu
-        inp = inp.cuda(non_blocking=True)
-        target = target.cuda(non_blocking=True)
+        # move to the eval device
+        inp = inp.to(device, non_blocking=True)
+        target = target.to(device, non_blocking=True)
 
         # forward
         with torch.no_grad():
-            if "vit" in args.arch:
+            if is_vit:
                 intermediate_output = model.get_intermediate_layers(inp, n)
                 output = torch.cat([x[:, 0] for x in intermediate_output], dim=-1)
                 if avgpool:
@@ -173,7 +188,7 @@ def train(model, linear_classifier, optimizer, loader, epoch, n, avgpool):
         output = linear_classifier(output)
 
         # compute cross entropy loss
-        loss = nn.CrossEntropyLoss()(output, target)
+        loss = criterion(output, target)
 
         # compute the gradients
         optimizer.zero_grad()
@@ -182,8 +197,9 @@ def train(model, linear_classifier, optimizer, loader, epoch, n, avgpool):
         # step
         optimizer.step()
 
-        # log 
-        torch.cuda.synchronize()
+        # log
+        if device.type == "cuda":
+            torch.cuda.synchronize()
         metric_logger.update(loss=loss.item())
         metric_logger.update(lr=optimizer.param_groups[0]["lr"])
     # gather the stats from all processes
@@ -193,18 +209,20 @@ def train(model, linear_classifier, optimizer, loader, epoch, n, avgpool):
 
 
 @torch.no_grad()
-def validate_network(val_loader, model, linear_classifier, n, avgpool):
+def validate_network(val_loader, model, linear_classifier, n, avgpool, is_vit, device):
     linear_classifier.eval()
     metric_logger = utils.MetricLogger(delimiter="  ")
     header = 'Test:'
+    num_labels = utils.unwrap_model(linear_classifier).num_labels
+    criterion = nn.CrossEntropyLoss()
     for inp, target in metric_logger.log_every(val_loader, 20, header):
-        # move to gpu
-        inp = inp.cuda(non_blocking=True)
-        target = target.cuda(non_blocking=True)
+        # move to the eval device
+        inp = inp.to(device, non_blocking=True)
+        target = target.to(device, non_blocking=True)
 
         # forward
         with torch.no_grad():
-            if "vit" in args.arch:
+            if is_vit:
                 intermediate_output = model.get_intermediate_layers(inp, n)
                 output = torch.cat([x[:, 0] for x in intermediate_output], dim=-1)
                 if avgpool:
@@ -213,9 +231,9 @@ def validate_network(val_loader, model, linear_classifier, n, avgpool):
             else:
                 output = model(inp)
         output = linear_classifier(output)
-        loss = nn.CrossEntropyLoss()(output, target)
+        loss = criterion(output, target)
 
-        if linear_classifier.module.num_labels >= 5:
+        if num_labels >= 5:
             acc1, acc5 = utils.accuracy(output, target, topk=(1, 5))
         else:
             acc1, = utils.accuracy(output, target, topk=(1,))
@@ -223,9 +241,9 @@ def validate_network(val_loader, model, linear_classifier, n, avgpool):
         batch_size = inp.shape[0]
         metric_logger.update(loss=loss.item())
         metric_logger.meters['acc1'].update(acc1.item(), n=batch_size)
-        if linear_classifier.module.num_labels >= 5:
+        if num_labels >= 5:
             metric_logger.meters['acc5'].update(acc5.item(), n=batch_size)
-    if linear_classifier.module.num_labels >= 5:
+    if num_labels >= 5:
         print('* Acc@1 {top1.global_avg:.3f} Acc@5 {top5.global_avg:.3f} loss {losses.global_avg:.3f}'
           .format(top1=metric_logger.acc1, top5=metric_logger.acc5, losses=metric_logger.loss))
     else:
@@ -270,7 +288,8 @@ if __name__ == '__main__':
     parser.add_argument('--batch_size_per_gpu', default=128, type=int, help='Per-GPU batch-size')
     parser.add_argument("--dist_url", default="env://", type=str, help="""url used to set up
         distributed training; see https://pytorch.org/docs/stable/distributed.html""")
-    parser.add_argument("--local_rank", default=0, type=int, help="Please ignore and do not set this argument.")
+    parser.add_argument("--local-rank", "--local_rank", default=0, type=int, dest="local_rank",
+        help="Please ignore and do not set this argument.")
     parser.add_argument('--data_path', default='/path/to/imagenet/', type=str)
     parser.add_argument('--num_workers', default=10, type=int, help='Number of data loading workers per GPU.')
     parser.add_argument('--val_freq', default=1, type=int, help="Epoch frequency for validation.")

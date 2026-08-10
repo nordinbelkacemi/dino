@@ -76,27 +76,24 @@ def eval_video_tracking_davis(args, model, frame_list, video_dir, first_seg, seg
         _, frame_tar_seg = torch.max(frame_tar_avg, dim=0)
 
         # saving to disk
-        frame_tar_seg = np.array(frame_tar_seg.squeeze().cpu(), dtype=np.uint8)
-        frame_tar_seg = np.array(Image.fromarray(frame_tar_seg).resize((ori_w, ori_h), 0))
+        # go through .numpy() rather than np.array(tensor, dtype=...): numpy 2 cannot pass
+        # its `copy` keyword through torch's __array__ and warns about it
+        frame_tar_seg = frame_tar_seg.squeeze().cpu().numpy().astype(np.uint8)
+        frame_tar_seg = np.array(Image.fromarray(frame_tar_seg).resize((ori_w, ori_h), Image.Resampling.NEAREST))
         frame_nm = frame_list[cnt].split('/')[-1].replace(".jpg", ".png")
         imwrite_indexed(os.path.join(video_folder, frame_nm), frame_tar_seg, color_palette)
 
 
-def restrict_neighborhood(h, w):
+def restrict_neighborhood(h, w, size_mask_neighborhood, device):
     # We restrict the set of source nodes considered to a spatial neighborhood of the query node (i.e. ``local attention'')
-    mask = torch.zeros(h, w, h, w)
-    for i in range(h):
-        for j in range(w):
-            for p in range(2 * args.size_mask_neighborhood + 1):
-                for q in range(2 * args.size_mask_neighborhood + 1):
-                    if i - args.size_mask_neighborhood + p < 0 or i - args.size_mask_neighborhood + p >= h:
-                        continue
-                    if j - args.size_mask_neighborhood + q < 0 or j - args.size_mask_neighborhood + q >= w:
-                        continue
-                    mask[i, j, i - args.size_mask_neighborhood + p, j - args.size_mask_neighborhood + q] = 1
-
-    mask = mask.reshape(h * w, h * w)
-    return mask.cuda(non_blocking=True)
+    # mask[i, j, p, q] == 1 iff |i - p| <= size and |j - q| <= size. This used to be a
+    # quadruple Python loop; the vectorised form below is equivalent and far faster.
+    rows = torch.arange(h, device=device)
+    cols = torch.arange(w, device=device)
+    near_rows = (rows.view(h, 1) - rows.view(1, h)).abs() <= size_mask_neighborhood  # h x h
+    near_cols = (cols.view(w, 1) - cols.view(1, w)).abs() <= size_mask_neighborhood  # w x w
+    mask = near_rows.view(h, 1, h, 1) & near_cols.view(1, w, 1, w)
+    return mask.reshape(h * w, h * w).float()
 
 
 def norm_mask(mask):
@@ -130,7 +127,7 @@ def label_propagation(args, model, frame_tar, list_frame_feats, list_segs, mask_
 
     if args.size_mask_neighborhood > 0:
         if mask_neighborhood is None:
-            mask_neighborhood = restrict_neighborhood(h, w)
+            mask_neighborhood = restrict_neighborhood(h, w, args.size_mask_neighborhood, feat_tar.device)
             mask_neighborhood = mask_neighborhood.unsqueeze(0).repeat(ncontext, 1, 1)
         aff *= mask_neighborhood
 
@@ -139,9 +136,9 @@ def label_propagation(args, model, frame_tar, list_frame_feats, list_segs, mask_
     tk_val_min, _ = torch.min(tk_val, dim=0)
     aff[aff < tk_val_min] = 0
 
-    aff = aff / torch.sum(aff, keepdim=True, axis=0)
+    aff = aff / torch.sum(aff, keepdim=True, dim=0)
 
-    list_segs = [s.cuda() for s in list_segs]
+    list_segs = [s.to(aff.device) for s in list_segs]
     segs = torch.cat(list_segs)
     nmb_context, C, h, w = segs.shape
     segs = segs.reshape(nmb_context, C, -1).transpose(2, 1).reshape(-1, C).T # C x nmb_context*h*w
@@ -152,7 +149,8 @@ def label_propagation(args, model, frame_tar, list_frame_feats, list_segs, mask_
 
 def extract_feature(model, frame, return_h_w=False):
     """Extract one frame feature everytime."""
-    out = model.get_intermediate_layers(frame.unsqueeze(0).cuda(), n=1)[0]
+    device = next(model.parameters()).device
+    out = model.get_intermediate_layers(frame.unsqueeze(0).to(device), n=1)[0]
     out = out[:, 1:, :]  # we discard the [CLS] token
     h, w = int(frame.shape[1] / model.patch_embed.patch_size), int(frame.shape[2] / model.patch_embed.patch_size)
     dim = out.shape[-1]
@@ -181,7 +179,7 @@ def to_one_hot(y_tensor, n_dims=None):
     if(n_dims is None):
         n_dims = int(y_tensor.max()+ 1)
     _,h,w = y_tensor.size()
-    y_tensor = y_tensor.type(torch.LongTensor).view(-1, 1)
+    y_tensor = y_tensor.long().view(-1, 1)
     n_dims = n_dims if n_dims is not None else int(torch.max(y_tensor)) + 1
     y_one_hot = torch.zeros(y_tensor.size()[0], n_dims).scatter_(1, y_tensor, 1)
     y_one_hot = y_one_hot.view(h,w,n_dims)
@@ -236,7 +234,7 @@ def read_seg(seg_dir, factor, scale_size=[480]):
     else:
         _th = scale_size[1]
         _tw = scale_size[0]
-    small_seg = np.array(seg.resize((_tw // factor, _th // factor), 0))
+    small_seg = np.array(seg.resize((_tw // factor, _th // factor), Image.Resampling.NEAREST))
     small_seg = torch.from_numpy(small_seg.copy()).contiguous().float().unsqueeze(0)
     return to_one_hot(small_seg), np.asarray(seg)
 
@@ -270,7 +268,8 @@ if __name__ == '__main__':
     # building network
     model = vits.__dict__[args.arch](patch_size=args.patch_size, num_classes=0)
     print(f"Model {args.arch} {args.patch_size}x{args.patch_size} built.")
-    model.cuda()
+    args.device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    model.to(args.device)
     utils.load_pretrained_weights(model, args.pretrained_weights, args.checkpoint_key, args.arch, args.patch_size)
     for param in model.parameters():
         param.requires_grad = False
@@ -281,7 +280,8 @@ if __name__ == '__main__':
         color_palette.append([int(i) for i in line.decode("utf-8").split('\n')[0].split(" ")])
     color_palette = np.asarray(color_palette, dtype=np.uint8).reshape(-1,3)
 
-    video_list = open(os.path.join(args.data_path, "ImageSets/2017/val.txt")).readlines()
+    with open(os.path.join(args.data_path, "ImageSets/2017/val.txt")) as f:
+        video_list = f.readlines()
     for i, video_name in enumerate(video_list):
         video_name = video_name.strip()
         print(f'[{i}/{len(video_list)}] Begin to segmentate video {video_name}.')
