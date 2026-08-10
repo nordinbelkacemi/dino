@@ -18,6 +18,7 @@ Mostly copy-paste from torchvision references or other public repos like DETR:
 https://github.com/facebookresearch/detr/blob/master/util/misc.py
 """
 import argparse
+import atexit
 import os
 import sys
 import time
@@ -460,6 +461,12 @@ def is_dist_avail_and_initialized():
     return True
 
 
+def _destroy_process_group_at_exit():
+    """Shut the process group down cleanly, silencing torch's leaked-resources warning."""
+    if is_dist_avail_and_initialized():
+        dist.destroy_process_group()
+
+
 def collective_device():
     """Device that collectives must operate on: NCCL needs CUDA tensors, gloo needs CPU ones."""
     if is_dist_avail_and_initialized() and dist.get_backend() == "nccl":
@@ -639,6 +646,9 @@ def init_distributed_mode(args):
 
     print('| distributed init (rank {}): {}, backend: {}'.format(
         args.rank, args.dist_url, backend), flush=True)
+    # every entrypoint that inits a group should also tear it down; doing it here keeps
+    # the scripts themselves unchanged
+    atexit.register(_destroy_process_group_at_exit)
     barrier()
     setup_for_distributed(args.rank == 0)
 
