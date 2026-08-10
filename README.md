@@ -177,6 +177,11 @@ Notes for Kaggle specifically:
 * **Internet off.** XCiT backbones are fetched from `torch.hub` and are unavailable when the
   session has no internet; every other architecture works offline. Pretrained DINO weights
   also need internet — otherwise pass `--pretrained_weights` pointing at a Kaggle dataset.
+* **Importing the modules in a notebook cell.** `%cd` into the repo is not enough: a
+  Jupyter kernel puts its *startup* directory on `sys.path`, so `import vision_transformer`
+  still fails. Add the repo explicitly:
+  `import sys; sys.path.insert(0, "/kaggle/working/dino")`.
+  Cells that shell out (`!python main_dino.py ...`) are unaffected.
 * **Workers.** `--num_workers` is clamped to the CPUs actually available (Kaggle gives ~4),
   so the SLURM-oriented default of 10 will not thrash.
 * **Checkpoints.** Write them under `/kaggle/working` so they survive the session, and note
